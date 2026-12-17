@@ -1,0 +1,7 @@
+torch>=2.2
+transformers>=4.45,<5
+tokenizers>=0.20
+datasets>=3.0
+numpy>=1.26
+tqdm>=4.66
+sentencepiece>=0.2

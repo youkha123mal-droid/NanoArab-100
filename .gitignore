@@ -1,0 +1,7 @@
+.venv/
+data/
+checkpoint/
+output_hf/
+llama.cpp/
+*.gguf
+__pycache__/
