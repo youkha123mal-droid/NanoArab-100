@@ -1,10 +1,11 @@
-name: ArabicNano training
+
+name: ArabicNano Training
 
 on:
   workflow_dispatch:
     inputs:
       train_steps:
-        description: "Training steps (start small; increase for real training)"
+        description: "Number of training steps"
         required: true
         default: "20000"
       max_docs:
@@ -12,72 +13,165 @@ on:
         required: true
         default: "30000"
 
+permissions:
+  contents: read
+
 jobs:
   train-and-quantize:
-    # This requires your own NVIDIA GPU runner registered with these labels.
+    name: Train Arabic model from scratch
+
     runs-on: [self-hosted, linux, x64, gpu]
+
     timeout-minutes: 720
+
     env:
-      TRAIN_STEPS: ${{ inputs.train_steps }}
-      MAX_DOCS: ${{ inputs.max_docs }}
+      TRAIN_STEPS: ${{ github.event.inputs.train_steps }}
+      MAX_DOCS: ${{ github.event.inputs.max_docs }}
       MAX_TEXT_MB: "1500"
       BATCH_SIZE: "2"
       SEQ_LEN: "1024"
       VOCAB_SIZE: "16000"
-      HF_HOME: ${{ runner.temp }}/hf-cache
+      HF_HOME: ${{ github.workspace }}/.hf-cache
+      PYTHONUNBUFFERED: "1"
 
     steps:
-      - name: Checkout
+
+      # 1. Download project
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check GPU
+      # 2. Check GPU
+      - name: Check NVIDIA GPU
         run: |
           nvidia-smi
           python3 --version
+          cmake --version
 
+      # 3. Install dependencies
       - name: Install Python dependencies
         run: |
           python3 -m venv .venv
+
           . .venv/bin/activate
+
           python -m pip install --upgrade pip
-          python -m pip install torch --index-url https://download.pytorch.org/whl/cu124
+
+          python -m pip install torch \
+            --index-url https://download.pytorch.org/whl/cu124
+
           python -m pip install -r requirements.txt
 
+      # 4. Verify CUDA
+      - name: Verify CUDA
+        run: |
+          . .venv/bin/activate
+
+          python -c "
+          import torch
+          print('PyTorch:', torch.__version__)
+          print('CUDA:', torch.cuda.is_available())
+
+          if not torch.cuda.is_available():
+              raise RuntimeError('NVIDIA CUDA GPU is required')
+
+          print('GPU:', torch.cuda.get_device_name(0))
+          "
+
+      # 5. Prepare Arabic dataset
       - name: Prepare Arabic corpus and tokenizer
         run: |
           . .venv/bin/activate
+
           python scripts/prepare.py
 
-      - name: Train from random initialization
+          ls -lh data/
+
+      # 6. Train from random initialization
+      - name: Train ArabicNano from scratch
         run: |
           . .venv/bin/activate
+
           python scripts/train.py
 
-      - name: Get llama.cpp
-        run: |
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
-          cmake -S llama.cpp -B llama.cpp/build -DGGML_CUDA=ON
-          cmake --build llama.cpp/build --config Release -j 2
+          ls -lh output_hf/
 
-      - name: Convert Hugging Face model to GGUF
+      # 7. Export tokenizer
+      - name: Export tokenizer
         run: |
           . .venv/bin/activate
-          python llama.cpp/convert_hf_to_gguf.py output_hf \
-            --outfile arabicnano-f16.gguf --outtype f16
 
-      - name: Quantize to Q2_K
+          python - <<'PY'
+          from transformers import PreTrainedTokenizerFast
+
+          tokenizer = PreTrainedTokenizerFast(
+              tokenizer_file="tokenizer.json",
+              pad_token="[PAD]",
+              unk_token="[UNK]",
+              bos_token="[BOS]",
+              eos_token="[EOS]"
+          )
+
+          tokenizer.save_pretrained("output_hf")
+
+          print("Tokenizer exported successfully")
+          PY
+
+      # 8. Download llama.cpp
+      - name: Get llama.cpp
+        run: |
+          git clone --depth 1 \
+            https://github.com/ggml-org/llama.cpp.git
+
+      # 9. Build llama.cpp
+      - name: Build llama.cpp
+        run: |
+          cmake -S llama.cpp -B llama.cpp/build \
+            -DGGML_CUDA=ON \
+            -DCMAKE_BUILD_TYPE=Release
+
+          cmake --build llama.cpp/build \
+            --config Release \
+            -j 2
+
+      # 10. Convert model to GGUF
+      - name: Convert model to GGUF
+        run: |
+          . .venv/bin/activate
+
+          python llama.cpp/convert_hf_to_gguf.py \
+            output_hf \
+            --outfile arabicnano-f16.gguf \
+            --outtype f16
+
+      # 11. Quantize Q2_K
+      - name: Quantize model Q2_K
         run: |
           ./llama.cpp/build/bin/llama-quantize \
-            arabicnano-f16.gguf arabicnano-q2_k.gguf Q2_K
+            arabicnano-f16.gguf \
+            arabicnano-q2_k.gguf \
+            Q2_K
+
+      # 12. Verify output
+      - name: Verify model
+        run: |
           ls -lh arabicnano-q2_k.gguf
 
-      - name: Upload model artifact
+          test -s arabicnano-q2_k.gguf
+
+          echo "Model created successfully"
+
+      # 13. Upload final model
+      - name: Upload ArabicNano model
         uses: actions/upload-artifact@v4
+
         with:
-          name: arabicnano-q2-gguf
+          name: ArabicNano-Q2-K
+
           path: |
             arabicnano-q2_k.gguf
             tokenizer.json
             tokenizer_meta.json
+
           if-no-files-found: error
+
           retention-days: 30
