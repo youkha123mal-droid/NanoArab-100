@@ -1,0 +1,83 @@
+name: ArabicNano training
+
+on:
+  workflow_dispatch:
+    inputs:
+      train_steps:
+        description: "Training steps (start small; increase for real training)"
+        required: true
+        default: "20000"
+      max_docs:
+        description: "Maximum Arabic Wikipedia documents"
+        required: true
+        default: "30000"
+
+jobs:
+  train-and-quantize:
+    # This requires your own NVIDIA GPU runner registered with these labels.
+    runs-on: [self-hosted, linux, x64, gpu]
+    timeout-minutes: 720
+    env:
+      TRAIN_STEPS: ${{ inputs.train_steps }}
+      MAX_DOCS: ${{ inputs.max_docs }}
+      MAX_TEXT_MB: "1500"
+      BATCH_SIZE: "2"
+      SEQ_LEN: "1024"
+      VOCAB_SIZE: "16000"
+      HF_HOME: ${{ runner.temp }}/hf-cache
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check GPU
+        run: |
+          nvidia-smi
+          python3 --version
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m venv .venv
+          . .venv/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cu124
+          python -m pip install -r requirements.txt
+
+      - name: Prepare Arabic corpus and tokenizer
+        run: |
+          . .venv/bin/activate
+          python scripts/prepare.py
+
+      - name: Train from random initialization
+        run: |
+          . .venv/bin/activate
+          python scripts/train.py
+
+      - name: Get llama.cpp
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
+          cmake -S llama.cpp -B llama.cpp/build -DGGML_CUDA=ON
+          cmake --build llama.cpp/build --config Release -j 2
+
+      - name: Convert Hugging Face model to GGUF
+        run: |
+          . .venv/bin/activate
+          python llama.cpp/convert_hf_to_gguf.py output_hf \
+            --outfile arabicnano-f16.gguf --outtype f16
+
+      - name: Quantize to Q2_K
+        run: |
+          ./llama.cpp/build/bin/llama-quantize \
+            arabicnano-f16.gguf arabicnano-q2_k.gguf Q2_K
+          ls -lh arabicnano-q2_k.gguf
+
+      - name: Upload model artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arabicnano-q2-gguf
+          path: |
+            arabicnano-q2_k.gguf
+            tokenizer.json
+            tokenizer_meta.json
+          if-no-files-found: error
+          retention-days: 30
