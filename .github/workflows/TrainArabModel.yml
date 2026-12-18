@@ -1,0 +1,302 @@
+name: Train Arabic Friend Chat Model (250M, all GGUF quants)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "train = تدريب أساسي (كرره) | finish = ضبط للمحادثة + كل التكميمات"
+        type: choice
+        options: [train, finish]
+        default: train
+      hours:
+        description: "ساعات التدريب في التشغيلة (أقصى حد عملي 4.5)"
+        default: "4"
+      total_steps:
+        description: "إجمالي خطوات التدريب الأساسي"
+        default: "30000"
+      runner:
+        description: "ubuntu-latest = معالج مجاني، أو اسم GPU runner عندك"
+        default: "ubuntu-latest"
+      gpu:
+        description: "الجهاز فيه GPU؟"
+        type: boolean
+        default: false
+
+concurrency:
+  group: arabic-llm-250m
+
+jobs:
+  run:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      WORK: work
+      TOTAL_STEPS: ${{ inputs.total_steps }}
+      WIKI_DOCS: "200000"
+      CHAT_STEPS: "300"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install torch (CPU)
+        if: ${{ !inputs.gpu }}
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install torch (GPU)
+        if: ${{ inputs.gpu }}
+        run: pip install torch
+
+      - name: Install libraries
+        run: pip install numpy datasets sentencepiece transformers protobuf
+
+      - name: Restore previous progress
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            work/*.npy
+            work/spm.*
+            work/*.pt
+          key: arabic-llm-250m-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: arabic-llm-250m-
+
+      - name: Write script
+        run: |
+          cat > train_arabic_llm.py <<'EOF'
+          """250M Arabic chat LLaMA -> GGUF (all quants)"""
+          import os, sys, time, math, shutil, subprocess
+          import numpy as np
+          import torch, torch.nn.functional as F
+          import sentencepiece as spm
+          from transformers import LlamaConfig, LlamaForCausalLM
+
+          WORK = os.environ.get("WORK", "work")
+          TOTAL_STEPS = int(os.environ.get("TOTAL_STEPS", 20000))
+          CHAT_STEPS = int(os.environ.get("CHAT_STEPS", 300))
+          DEV = "cuda" if torch.cuda.is_available() else "cpu"
+          VOCAB, BLOCK, LR = 8000, 512, 4e-4
+          MICRO, ACCUM = (8, 8) if DEV == "cuda" else (4, 4)
+          torch.set_num_threads(os.cpu_count())
+          P = lambda n: f"{WORK}/{n}"
+
+
+          def build():
+              return LlamaForCausalLM(LlamaConfig(
+                  vocab_size=VOCAB, hidden_size=1024, intermediate_size=2560,
+                  num_hidden_layers=20, num_attention_heads=16,
+                  max_position_embeddings=BLOCK, tie_word_embeddings=True,
+                  bos_token_id=1, eos_token_id=2, attn_implementation="sdpa"))
+
+
+          def chat_convs():
+              import json
+              out = []
+              if os.path.exists("chat_data.jsonl"):
+                  for line in open("chat_data.jsonl", encoding="utf-8"):
+                      if not line.strip():
+                          continue
+                      r = json.loads(line)
+                      t = r.get("turns") or [r["user"], r["bot"]]
+                      out.append(" ".join(("<user> " if i % 2 == 0 else "<bot> ") + x.strip()
+                                          for i, x in enumerate(t)))
+              if not out or os.environ.get("USE_CIDAR") == "1":
+                  from datasets import load_dataset
+                  out += [f"<user> {r['instruction'].strip()} <bot> {r['output'].strip()}"
+                          for r in load_dataset("arbml/CIDAR", split="train")]
+              return out
+
+
+          def encode_save(sp, name, docs):
+              out = []
+              for i in range(0, len(docs), 1000):
+                  for ids in sp.encode(docs[i:i + 1000]):
+                      out.append(np.array([sp.bos_id()] + ids + [sp.eos_id()], dtype=np.uint16))
+              np.save(name, np.concatenate(out))
+              print(name, sum(len(o) for o in out), "tokens")
+
+
+          def build_chat():
+              sp = spm.SentencePieceProcessor(model_file=P("spm.model"))
+              encode_save(sp, P("chat.npy"), chat_convs())
+
+
+          def prep():
+              os.makedirs(WORK, exist_ok=True)
+              if not os.path.exists(P("wiki.npy")):
+                  from datasets import load_dataset
+                  wiki = load_dataset("wikimedia/wikipedia", "20231101.ar", split="train", streaming=True)
+                  texts = [r["text"][:4000] for r in wiki.take(int(os.environ.get("WIKI_DOCS", 200000)))]
+                  corpus = [t[:1500] for t in texts[::6]] + chat_convs() * 3
+                  spm.SentencePieceTrainer.train(
+                      sentence_iterator=iter(corpus), model_prefix=P("spm"), vocab_size=VOCAB,
+                      model_type="bpe", max_sentence_length=20000,
+                      user_defined_symbols=["<user>", "<bot>"])
+                  sp = spm.SentencePieceProcessor(model_file=P("spm.model"))
+                  encode_save(sp, P("wiki.npy"), texts)
+              if not os.path.exists(P("chat.npy")):
+                  build_chat()
+
+
+          def get_batch(data, dev):
+              ix = np.random.randint(0, len(data) - BLOCK - 1, MICRO)
+              b = torch.from_numpy(np.stack([data[i:i + BLOCK + 1] for i in ix]).astype(np.int64)).to(dev)
+              return b[:, :-1], b[:, 1:]
+
+
+          def lr_at(step, peak, warm, total):
+              if step < warm:
+                  return peak * (step + 1) / warm
+              p = min(1.0, (step - warm) / max(1, total - warm))
+              return peak * (0.1 + 0.45 * (1 + math.cos(math.pi * p)))
+
+
+          def save_ckpt(path, model, opt, step):
+              torch.save({"model": model.state_dict(), "opt": opt.state_dict() if opt else None,
+                          "step": step}, path + ".tmp")
+              os.replace(path + ".tmp", path)
+
+
+          def loop(model, opt, datas, probs, step, end_step, seconds, peak, warm, total, path):
+              dev = DEV
+              gpu = dev == "cuda"
+              bf16 = gpu and torch.cuda.get_device_capability()[0] >= 8
+              dtype = torch.bfloat16 if bf16 else torch.float16
+              scaler = torch.amp.GradScaler("cuda", enabled=gpu and not bf16)
+              start = last = time.time()
+              model.train()
+              while step < end_step and time.time() - start < seconds:
+                  for g in opt.param_groups:
+                      g["lr"] = lr_at(step, peak, warm, total)
+                  for _ in range(ACCUM):
+                      data = datas[np.random.choice(len(datas), p=probs)]
+                      x, y = get_batch(data, dev)
+                      with torch.autocast("cuda", dtype=dtype, enabled=gpu):
+                          logits = model(x).logits
+                      loss = F.cross_entropy(logits.float().flatten(0, 1), y.flatten()) / ACCUM
+                      scaler.scale(loss).backward()
+                  scaler.unscale_(opt)
+                  torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                  scaler.step(opt); scaler.update()
+                  opt.zero_grad(set_to_none=True)
+                  step += 1
+                  if step % 50 == 0:
+                      print(f"step {step}/{total} loss {loss.item() * ACCUM:.3f}", flush=True)
+                  if time.time() - last > 600:
+                      save_ckpt(path, model, opt, step); last = time.time()
+              save_ckpt(path, model, opt, step)
+              return step
+
+
+          def new_opt(model, lr):
+              return torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95),
+                                       weight_decay=0.1, fused=DEV == "cuda")
+
+
+          def train(hours):
+              model = build().to(DEV)
+              print("params:", sum(p.numel() for p in model.parameters()))
+              opt, step = new_opt(model, LR), 0
+              if os.path.exists(P("base.pt")):
+                  c = torch.load(P("base.pt"), map_location=DEV)
+                  model.load_state_dict(c["model"]); opt.load_state_dict(c["opt"]); step = c["step"]
+                  print("استكمال من الخطوة", step)
+              wiki = np.load(P("wiki.npy"), mmap_mode="r")
+              step = loop(model, opt, [wiki], [1.0], step, TOTAL_STEPS, hours * 3600,
+                          LR, 300, TOTAL_STEPS, P("base.pt"))
+              print("خلص التدريب الأساسي" if step >= TOTAL_STEPS else f"وقفت عند {step}، شغّل الأمر تاني")
+
+
+          def chat():
+              build_chat()
+              model = build().to(DEV)
+              model.load_state_dict(torch.load(P("base.pt"), map_location=DEV)["model"])
+              wiki = np.load(P("wiki.npy"), mmap_mode="r")
+              chats = np.load(P("chat.npy"), mmap_mode="r")
+              loop(model, new_opt(model, 1e-4), [chats, wiki], [0.75, 0.25], 0, CHAT_STEPS,
+                   1e9, 1e-4, 20, CHAT_STEPS, P("chat.pt"))
+              sp = spm.SentencePieceProcessor(model_file=P("spm.model"))
+              model.eval()
+              for q in ["ازيك يا معلم", "قولي نكتة", "تعالى نلعب لعبة"]:
+                  ids = torch.tensor([[sp.bos_id()] + sp.encode(f"<user> {q} <bot>")]).to(DEV)
+                  out = model.generate(ids, max_new_tokens=100, do_sample=True, temperature=0.7,
+                                       top_k=40, repetition_penalty=1.2, eos_token_id=sp.eos_id())
+                  print(q, "->", sp.decode(out[0, ids.shape[1]:].tolist()))
+
+
+          QUANTS = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S",
+                    "Q4_0", "Q3_K_L", "Q3_K_M", "Q3_K_S", "Q2_K"]
+
+
+          def run(*cmd):
+              subprocess.run(list(cmd), check=True)
+
+
+          def export():
+              path = P("chat.pt") if os.path.exists(P("chat.pt")) else P("base.pt")
+              model = build()
+              model.load_state_dict(torch.load(path, map_location="cpu")["model"])
+              model.save_pretrained(P("hf"))
+              shutil.copy(P("spm.model"), P("hf/tokenizer.model"))
+              if not os.path.exists("llama.cpp"):
+                  run("git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp")
+              run(sys.executable, "-m", "pip", "install", "-q", "./llama.cpp/gguf-py")
+              run("cmake", "-S", "llama.cpp", "-B", "llama.cpp/build", "-DCMAKE_BUILD_TYPE=Release",
+                  "-DLLAMA_CURL=OFF")
+              run("cmake", "--build", "llama.cpp/build", "--target", "llama-quantize", "-j", str(os.cpu_count()))
+              os.makedirs(P("gguf"), exist_ok=True)
+              f16 = P("gguf/arabic-chat-F16.gguf")
+              run(sys.executable, "llama.cpp/convert_hf_to_gguf.py", P("hf"), "--outtype", "f16", "--outfile", f16)
+              for q in QUANTS:
+                  run("llama.cpp/build/bin/llama-quantize", f16, P(f"gguf/arabic-chat-{q}.gguf"), q)
+              open(P("Modelfile"), "w").write(
+                  'FROM ./gguf/arabic-chat-Q4_K_M.gguf\nTEMPLATE "<user> {{ .Prompt }} <bot>"\n'
+                  "PARAMETER temperature 0.8\nPARAMETER repeat_penalty 1.2\n"
+                  "PARAMETER num_ctx 512\nPARAMETER num_predict 100\n")
+              for f in sorted(os.listdir(P("gguf"))):
+                  print(f, f"{os.path.getsize(P('gguf/' + f)) / 1e6:.0f} MB")
+
+
+          if __name__ == "__main__":
+              cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+              if cmd == "prep": prep()
+              elif cmd == "train": train(float(sys.argv[2]) if len(sys.argv) > 2 else 8)
+              elif cmd == "chat": chat()
+              elif cmd == "export": export()
+              else: print(__doc__)
+          EOF
+
+      - name: Prepare data
+        run: python train_arabic_llm.py prep
+
+      - name: Base training
+        if: ${{ inputs.stage == 'train' }}
+        run: python train_arabic_llm.py train ${{ inputs.hours }}
+
+      - name: Chat fine-tune
+        if: ${{ inputs.stage == 'finish' }}
+        run: python train_arabic_llm.py chat
+
+      - name: Export all GGUF quantizations
+        if: ${{ inputs.stage == 'finish' }}
+        run: python train_arabic_llm.py export
+
+      - name: Save progress
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            work/*.npy
+            work/spm.*
+            work/*.pt
+          key: arabic-llm-250m-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload models
+        if: ${{ inputs.stage == 'finish' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: arabic-chat-gguf
+          path: |
+            work/gguf/*.gguf
+            work/Modelfile
