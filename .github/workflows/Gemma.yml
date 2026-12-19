@@ -1,0 +1,315 @@
+name: Gemma 270M Arabic-English Chat (pruned vocab, GGUF Q8_0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "ساعات الضبط على المحادثة (بيقفل أول ما تخلص)"
+        default: "3"
+      max_mb:
+        description: "أقصى حجم لملف GGUF Q8_0 بالميجا (القاموس بيتقص تلقائياً علشانه)"
+        default: "150"
+      model_id:
+        description: "النموذج الأصلي على Hugging Face"
+        default: "google/gemma-3-270m-it"
+
+concurrency:
+  group: gemma-ar-en
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      WORK: work
+      MAX_MB: ${{ inputs.max_mb }}
+      MODEL_ID: ${{ inputs.model_id }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      MAX_MIN: "320"
+    steps:
+      - name: Mark start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy datasets sentencepiece protobuf huggingface_hub "transformers>=4.55"
+
+      - name: Restore previous progress
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            work/model
+            work/web.npy
+          key: gemma-ar-en-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: gemma-ar-en-
+
+      - name: Write script
+        run: |
+          cat > gemma_ar_en.py <<'EOF'
+          """Gemma-3-270M -> Arabic/English-only vocab (pruned to fit MAX_MB) -> chat fine-tune -> GGUF Q8_0"""
+          import os, re, sys, json, time, random, shutil, subprocess
+          from collections import Counter
+          import numpy as np
+          import torch
+
+          WORK = os.environ.get("WORK", "work")
+          MODEL_ID = os.environ.get("MODEL_ID", "google/gemma-3-270m-it")
+          MAX_MB = float(os.environ.get("MAX_MB", 150))
+          N_AR = int(os.environ.get("N_AR", 20000))
+          N_EN = int(os.environ.get("N_EN", 20000))
+          CHAT_MIX = float(os.environ.get("CHAT_MIX", 0.5))
+          BLOCK, MICRO, ACCUM, LR = 256, 4, 4, 3e-5
+          DEFAULT_TEMPLATE = (
+              "{{ bos_token }}{% for m in messages %}{% set r = 'model' if m['role'] == 'assistant' else m['role'] %}"
+              "{{ '<start_of_turn>' + r + '\n' + m['content'] | trim + '<end_of_turn>\n' }}{% endfor %}"
+              "{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}")
+          torch.set_num_threads(os.cpu_count())
+          P = lambda n: f"{WORK}/{n}"
+
+
+          def hard_deadline(hours):
+              hard = int(os.environ.get("JOB_START", time.time())) + int(os.environ.get("MAX_MIN", 320)) * 60
+              return min(time.time() + hours * 3600, hard)
+
+
+          def fmt(turns):
+              return "".join(f"<start_of_turn>{'user' if i % 2 == 0 else 'model'}\n{t.strip()}<end_of_turn>\n"
+                             for i, t in enumerate(turns))
+
+
+          def chat_convs():
+              out = []
+              if os.path.exists("chat_data.jsonl"):
+                  for line in open("chat_data.jsonl", encoding="utf-8"):
+                      if line.strip():
+                          r = json.loads(line)
+                          out.append(fmt(r.get("turns") or [r["user"], r["bot"]]))
+              if not out:
+                  from datasets import load_dataset
+                  out = [fmt([r["instruction"], r["output"]]) for r in load_dataset("arbml/CIDAR", split="train")]
+              return out
+
+
+          def gather_texts():
+              from datasets import load_dataset
+              def take(name, cfg, n):
+                  try:
+                      ds = load_dataset(name, cfg, split="train", streaming=True).shuffle(seed=1, buffer_size=10000)
+                      got = [r["text"][:3000] for r in ds.take(n)]
+                      print(name, cfg, len(got), flush=True)
+                      return got
+                  except Exception as e:
+                      print("تخطي", name, cfg, e, flush=True)
+                      return []
+              return (take("wikimedia/wikipedia", "20231101.ar", N_AR)
+                      + take("HuggingFaceFW/fineweb-2", "arz_Arab", N_AR // 2)
+                      + take("HuggingFaceFW/fineweb-2", "arb_Arab", N_AR // 2)
+                      + take("wikimedia/wikipedia", "20231101.en", N_EN))
+
+
+          def ok_char(c):
+              o = ord(c)
+              return (o < 128 or c == "\u2581" or 0x0600 <= o <= 0x06FF or 0x0750 <= o <= 0x077F
+                      or 0xFB50 <= o <= 0xFDFF or 0xFE70 <= o <= 0xFEFF or 0x2000 <= o <= 0x206F or c in "«»…")
+
+
+          def prune():
+              info = P("model/prune_info.json")
+              if (os.path.exists(P("web.npy")) and os.path.exists(info)
+                      and json.load(open(info)).get("max_mb") == MAX_MB):
+                  print("النموذج المقصوص موجود، هكمل منه"); return
+              shutil.rmtree(P("model"), ignore_errors=True)
+              os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
+              from huggingface_hub import snapshot_download
+              from transformers import AutoTokenizer, AutoModelForCausalLM
+              from sentencepiece import sentencepiece_model_pb2 as pb
+              import sentencepiece as spm
+              try:
+                  orig = snapshot_download(MODEL_ID, token=os.environ.get("HF_TOKEN") or None,
+                                           allow_patterns=["*.json", "*.model", "*.safetensors", "*.jinja", "*.txt"])
+              except Exception as e:
+                  sys.exit(f"فشل تنزيل {MODEL_ID}: لازم تقبل رخصة Gemma على Hugging Face وتحط HF_TOKEN في Secrets. {e}")
+              os.makedirs(P("model"), exist_ok=True)
+              tok = AutoTokenizer.from_pretrained(orig)
+              model = AutoModelForCausalLM.from_pretrained(orig, torch_dtype=torch.float32)
+              emb = model.get_input_embeddings()
+              hidden = emb.weight.shape[1]
+              body_params = sum(p.numel() for p in model.parameters()) - emb.weight.numel()
+              # Q8_0 = 1.0625 byte/param ، وهامش 5% + حوالي 3MB للقاموس والـ norms
+              KEEP = int((MAX_MB * 1e6 * 0.95 - body_params * 1.0625 - 3e6) / (hidden * 1.0625))
+              if KEEP < 8000:
+                  sys.exit(f"الحد {MAX_MB}MB صغير جداً لنموذج الـ {body_params / 1e6:.0f}M معامل (بدون القاموس).")
+              print(f"القاموس المسموح بيه: {KEEP} توكن", flush=True)
+              texts, convs = gather_texts(), chat_convs()
+
+              counts = Counter()
+              docs = texts + convs
+              for i in range(0, len(docs), 500):
+                  for ids in tok(docs[i:i + 500], add_special_tokens=False)["input_ids"]:
+                      counts.update(ids)
+              print("توكنز مختلفة اتشافت:", len(counts), flush=True)
+
+              m = pb.ModelProto()
+              m.ParseFromString(open(f"{orig}/tokenizer.model", "rb").read())
+              n_pieces = len(m.pieces)
+              must = {0, 1, 2, 3} | {i for i in tok.all_special_ids if i < 1000}
+              for name in ["<start_of_turn>", "<end_of_turn>"]:
+                  must.add(tok.convert_tokens_to_ids(name))
+              for i, p in enumerate(m.pieces):
+                  if re.fullmatch(r"<0x[0-9A-Fa-f]{2}>", p.piece) or (len(p.piece) == 1 and ok_char(p.piece)):
+                      must.add(i)
+              keep = set(must)
+              for tid, _ in counts.most_common():
+                  if len(keep) >= max(KEEP, len(must)):
+                      break
+                  if tid < n_pieces:
+                      keep.add(tid)
+              keep_idx = sorted(keep)
+              remap = {old: new for new, old in enumerate(keep_idx)}
+              print("قاموس جديد:", len(keep_idx), "بدل", n_pieces, flush=True)
+
+              copies = []
+              for i in keep_idx:
+                  c = pb.ModelProto.SentencePiece(); c.CopyFrom(m.pieces[i]); copies.append(c)
+              del m.pieces[:]
+              m.pieces.extend(copies)
+              m.trainer_spec.vocab_size = len(copies)
+              open(P("model/tokenizer.model"), "wb").write(m.SerializeToString())
+
+              emb.weight = torch.nn.Parameter(emb.weight.data[torch.tensor(keep_idx)].clone())
+              emb.num_embeddings = len(keep_idx)
+              model.lm_head.weight = emb.weight
+              model.lm_head.out_features = len(keep_idx)
+              model.config.vocab_size = len(keep_idx)
+
+              def rm(x):
+                  if isinstance(x, (list, tuple)):
+                      return [remap[v] for v in x if v in remap]
+                  return remap.get(x)
+              for obj in (model.config, model.generation_config):
+                  for k in ("bos_token_id", "eos_token_id", "pad_token_id"):
+                      if getattr(obj, k, None) is not None:
+                          setattr(obj, k, rm(getattr(obj, k)))
+              model.save_pretrained(P("model"))
+              json.dump({"max_mb": MAX_MB}, open(P("model/prune_info.json"), "w"))
+              json.dump({"chat_template": tok.chat_template or DEFAULT_TEMPLATE, "add_bos_token": True,
+                         "bos_token": "<bos>", "eos_token": "<eos>"},
+                        open(P("model/tokenizer_config.json"), "w"), ensure_ascii=False)
+              n = sum(p.numel() for p in model.parameters())
+              print(f"المعاملات: {n / 1e6:.0f}M -> Q8_0 تقريباً {n * 1.0625 / 1e6:.0f} MB", flush=True)
+
+              sp = spm.SentencePieceProcessor(model_file=P("model/tokenizer.model"))
+              out, unk = [], 0
+              for i in range(0, len(texts), 1000):
+                  for ids in sp.encode(texts[i:i + 1000]):
+                      unk += sum(1 for t in ids if t == 3)
+                      out.append(np.array([2] + ids + [1], dtype=np.uint32))
+              web = np.concatenate(out)
+              print(f"توكنز التدريب: {len(web)}، نسبة unk: {unk / max(1, len(web)):.4%}", flush=True)
+              np.save(P("web.npy"), web)
+
+
+          def window(arr):
+              i = random.randint(0, len(arr) - BLOCK - 1)
+              return arr[i:i + BLOCK]
+
+
+          def train(hours):
+              import sentencepiece as spm
+              from transformers import AutoModelForCausalLM
+              deadline = hard_deadline(hours)
+              sp = spm.SentencePieceProcessor(model_file=P("model/tokenizer.model"))
+              model = AutoModelForCausalLM.from_pretrained(P("model"), torch_dtype=torch.float32,
+                                                           attn_implementation="eager")
+              web = np.load(P("web.npy"), mmap_mode="r")
+              ids = []
+              for c in chat_convs():
+                  ids += [2] + sp.encode(c)
+              chat = np.array(ids * (2 + BLOCK * 4 // max(1, len(ids))), dtype=np.uint32)
+              opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=0.01)
+              model.train()
+              step, last = 0, time.time()
+              while time.time() < deadline:
+                  for g in opt.param_groups:
+                      g["lr"] = LR * min(1.0, (step + 1) / 20)
+                  for _ in range(ACCUM):
+                      seqs = [window(chat if random.random() < CHAT_MIX else web) for _ in range(MICRO)]
+                      b = torch.from_numpy(np.stack(seqs).astype(np.int64))
+                      loss = model(input_ids=b, labels=b).loss / ACCUM
+                      loss.backward()
+                  torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                  opt.step(); opt.zero_grad(set_to_none=True)
+                  step += 1
+                  if step % 10 == 0:
+                      print(f"step {step} loss {loss.item() * ACCUM:.3f}", flush=True)
+                  if time.time() - last > 900:
+                      model.save_pretrained(P("model")); last = time.time()
+              model.save_pretrained(P("model"))
+              print("الوقت خلص عند الخطوة", step, "واتحفظ")
+              model.eval()
+              for q in ["مرحبا", "Hello, how are you?", "قولي نكتة"]:
+                  x = torch.tensor([[2] + sp.encode(fmt([q]) + "<start_of_turn>model\n")])
+                  with torch.no_grad():
+                      out = model.generate(x, max_new_tokens=80, do_sample=True, temperature=0.7, top_k=40,
+                                           repetition_penalty=1.1)
+                  print(q, "->", sp.decode(out[0, x.shape[1]:].tolist()), flush=True)
+
+
+          def export():
+              if not os.path.exists("llama.cpp"):
+                  subprocess.run(["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp"], check=True)
+              subprocess.run([sys.executable, "-m", "pip", "install", "-q", "./llama.cpp/gguf-py"], check=True)
+              os.makedirs(P("gguf"), exist_ok=True)
+              out = P("gguf/gemma270m-ar-en-chat-Q8_0.gguf")
+              subprocess.run([sys.executable, "llama.cpp/convert_hf_to_gguf.py", P("model"),
+                              "--outtype", "q8_0", "--outfile", out], check=True)
+              open(P("gguf/Modelfile"), "w").write(
+                  'FROM ./gemma270m-ar-en-chat-Q8_0.gguf\n'
+                  'TEMPLATE """<start_of_turn>user\n{{ .Prompt }}<end_of_turn>\n<start_of_turn>model\n"""\n'
+                  'PARAMETER stop "<end_of_turn>"\nPARAMETER temperature 0.8\nPARAMETER repeat_penalty 1.1\n')
+              size = os.path.getsize(out) / 1e6
+              print(f"الحجم النهائي: {size:.0f} MB")
+              if size > MAX_MB:
+                  print(f"تحذير: الحجم أكبر من الحد {MAX_MB} MB، قلّل max_mb وشغّل تاني")
+
+
+          if __name__ == "__main__":
+              cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+              if cmd == "prune": prune()
+              elif cmd == "train": train(float(sys.argv[2]))
+              elif cmd == "export": export()
+              else: print(__doc__)
+          EOF
+
+      - name: Prune vocabulary (Arabic + English only)
+        run: python gemma_ar_en.py prune
+
+      - name: Fine-tune for chat
+        run: python gemma_ar_en.py train ${{ inputs.hours }}
+
+      - name: Save progress
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            work/model
+            work/web.npy
+          key: gemma-ar-en-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Export GGUF Q8_0
+        run: python gemma_ar_en.py export
+
+      - name: Upload model
+        uses: actions/upload-artifact@v7
+        with:
+          name: gemma-ar-en-chat-q8
+          path: |
+            work/gguf/*.gguf
+            work/gguf/Modelfile
